@@ -93,6 +93,13 @@ ifeq ($(CFG_RISCV_SBI_MPXY_RPMI_REQFWD),y)
 $(call force,CFG_RISCV_SBI_MPXY_RPMI,y)
 endif
 
+# 'y' to drive RPMI-over-MPXY channels from notifications (MSI plus channel
+# events state) instead of polling them.
+CFG_RISCV_SBI_MPXY_RPMI_MSI ?= n
+ifeq ($(CFG_RISCV_SBI_MPXY_RPMI_MSI),y)
+$(call force,CFG_RISCV_SBI_MPXY_RPMI,y)
+endif
+
 # 'y' to let M-mode secure monitor handle the communication between OP-TEE OS
 # and untrusted domain.
 CFG_RISCV_WITH_M_MODE_SM ?= n
