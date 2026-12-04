@@ -85,6 +85,14 @@ ifeq ($(CFG_RISCV_SBI_MPXY_RPMI),y)
 $(call force,CFG_RISCV_SBI_MPXY,y)
 endif
 
+# 'y' to take the requests of the untrusted domain from an RPMI
+# REQUEST_FORWARD channel: the SBI implementation forwards them as RPMI
+# messages, which OP-TEE retrieves and completes over MPXY.
+CFG_RISCV_SBI_MPXY_RPMI_REQFWD ?= n
+ifeq ($(CFG_RISCV_SBI_MPXY_RPMI_REQFWD),y)
+$(call force,CFG_RISCV_SBI_MPXY_RPMI,y)
+endif
+
 # 'y' to let M-mode secure monitor handle the communication between OP-TEE OS
 # and untrusted domain.
 CFG_RISCV_WITH_M_MODE_SM ?= n

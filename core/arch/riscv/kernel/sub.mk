@@ -7,6 +7,7 @@ srcs-$(CFG_RISCV_SBI) += sbi.c
 srcs-$(CFG_RISCV_SBI_CONSOLE) += sbi_console.c
 srcs-$(CFG_RISCV_SBI_MPXY) += sbi_mpxy.c
 srcs-$(CFG_RISCV_SBI_MPXY_RPMI) += sbi_mpxy_rpmi.c
+srcs-$(CFG_RISCV_SBI_MPXY_RPMI_REQFWD) += sbi_mpxy_reqfwd.c
 srcs-y += boot.c
 srcs-y += hart.c
 srcs-y += entry.S
