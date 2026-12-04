@@ -475,6 +475,15 @@ ecall_from_user:
 	store_xregs sp, THREAD_SCALL_REG_EPC, REG_A0
 
 	/*
+	 * The trap cleared XSTATUS.IE, and the handler unmasks interrupts
+	 * in XIE alone: without IE a system call runs to its end with every
+	 * interrupt held off, a foreign one for as long as the call takes.
+	 * XIE is all masked here, so nothing is taken before the handler
+	 * says so, and the saved XSTATUS is what the XRET restores.
+	 */
+	csrs	CSR_XSTATUS, CSR_XSTATUS_IE
+
+	/*
 	 * a0 = struct thread_scall_regs *regs
 	 * Call thread_scall_handler(regs)
 	 */
