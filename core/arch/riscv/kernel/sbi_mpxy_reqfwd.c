@@ -9,6 +9,11 @@
  * MPXY channel of the REQUEST_FORWARD service group: it retrieves the
  * current forwarded message, handles it, and completes it with the
  * response data that goes back to the sender.
+ *
+ * A request is the registers of the OP-TEE ABI. It comes either as these
+ * alone, or as a TEE_CALL message of the RPMI TEE service group: the
+ * forwarded RPMI message is then complete, with its header, the call names
+ * OP-TEE as its service, and the registers are the service data.
  */
 
 #include <assert.h>
@@ -19,6 +24,7 @@
 #include <kernel/panic.h>
 #include <kernel/thread_private.h>
 #include <libfdt.h>
+#include <optee_msg.h>
 #include <riscv.h>
 #include <rpmi.h>
 #include <sbi.h>
@@ -33,6 +39,48 @@
 #include <trace.h>
 #include <util.h>
 
+/* RPMI TEE service group */
+#define RPMI_SRVGRP_TEE			0x0010
+
+/* TEE_CALL request data, followed by the service data */
+struct rpmi_tee_call_req {
+	uint32_t sender_id;
+	uint32_t target_id;
+	uint8_t service[16];
+	uint32_t service_data_len;
+};
+
+/* TEE_CALL response data, followed by the service response */
+struct rpmi_tee_call_resp {
+	int32_t status;
+	uint32_t service_rsp_len;
+};
+
+/* A forwarded TEE_CALL with a request of the OP-TEE ABI */
+struct reqfwd_tee_call {
+	struct rpmi_message_header hdr;
+	struct rpmi_tee_call_req call;
+	struct thread_abi_args args;
+} __packed;
+
+/* How the current request came, which is how its response goes back */
+enum reqfwd_encoding {
+	REQFWD_REGISTERS,
+	REQFWD_TEE_CALL,
+};
+
+/* The UUID of OP-TEE, OPTEE_MSG_UID_0 to OPTEE_MSG_UID_3, as bytes */
+static const uint8_t optee_service[16] = {
+	OPTEE_MSG_UID_0 >> 24, (OPTEE_MSG_UID_0 >> 16) & 0xff,
+	(OPTEE_MSG_UID_0 >> 8) & 0xff, OPTEE_MSG_UID_0 & 0xff,
+	OPTEE_MSG_UID_1 >> 24, (OPTEE_MSG_UID_1 >> 16) & 0xff,
+	(OPTEE_MSG_UID_1 >> 8) & 0xff, OPTEE_MSG_UID_1 & 0xff,
+	OPTEE_MSG_UID_2 >> 24, (OPTEE_MSG_UID_2 >> 16) & 0xff,
+	(OPTEE_MSG_UID_2 >> 8) & 0xff, OPTEE_MSG_UID_2 & 0xff,
+	OPTEE_MSG_UID_3 >> 24, (OPTEE_MSG_UID_3 >> 16) & 0xff,
+	(OPTEE_MSG_UID_3 >> 8) & 0xff, OPTEE_MSG_UID_3 & 0xff,
+};
+
 /* The REQUEST_FORWARD channel of a hart */
 struct reqfwd_hart {
 	uint32_t hart_id;
@@ -41,6 +89,12 @@ struct reqfwd_hart {
 
 static struct reqfwd_hart reqfwd_harts[CFG_TEE_CORE_NB_CORE] __nex_bss;
 static size_t reqfwd_hart_count __nex_bss;
+/* How the request a core is handling came, until it is completed */
+static enum reqfwd_encoding reqfwd_cur_encoding[CFG_TEE_CORE_NB_CORE]
+	__nex_bss;
+/* A channel the device tree gives to no hart serves any hart */
+static uint32_t reqfwd_any_channel_id __nex_bss;
+static bool reqfwd_any_channel __nex_bss;
 /* Response buffer of each core, as large as the MPXY shared memory */
 static void *reqfwd_buf[CFG_TEE_CORE_NB_CORE] __nex_bss;
 static size_t reqfwd_buf_size __nex_bss;
@@ -124,8 +178,12 @@ static TEE_Result reqfwd_init(void)
 		    fdt_get_reqfwd_hartid_by_channel_id(fdt,
 							channel->channel_id,
 							&hartid)) {
-			EMSG("No hart for RPMI reqfwd channel %"PRIu32,
-			     channel->channel_id);
+			if (!reqfwd_any_channel) {
+				reqfwd_any_channel_id = channel->channel_id;
+				reqfwd_any_channel = true;
+				DMSG("RPMI reqfwd channel %"PRIu32,
+				     channel->channel_id);
+			}
 			continue;
 		}
 
@@ -154,6 +212,9 @@ static uint32_t reqfwd_channel_id(void)
 	for (n = 0; n < reqfwd_hart_count; n++)
 		if (reqfwd_harts[n].hart_id == hartid)
 			return reqfwd_harts[n].channel_id;
+
+	if (reqfwd_any_channel)
+		return reqfwd_any_channel_id;
 
 	EMSG("No RPMI reqfwd channel for hart%"PRIu32, hartid);
 	panic();
@@ -228,29 +289,67 @@ static void reqfwd_complete_message(uint32_t channel_id, void *data,
 
 /*
  * Retrieve the next request of the untrusted domain: the registers of the
- * OP-TEE ABI, a0 to a7. Called with all exceptions masked.
+ * OP-TEE ABI, a0 to a7. A message that is not such a request is completed
+ * with an error status and the next one is taken. Called with all
+ * exceptions masked.
  */
-static void reqfwd_retrieve_request(uint32_t channel_id,
-				    struct thread_abi_args *args)
+static enum reqfwd_encoding
+reqfwd_retrieve_request(uint32_t channel_id, struct thread_abi_args *args)
 {
+	union {
+		struct thread_abi_args args;
+		struct reqfwd_tee_call tee_call;
+	} msg = { };
+	int32_t status = RPMI_ERR_NOTSUPP;
 	size_t len = 0;
 
-	len = reqfwd_retrieve_message(channel_id, args, sizeof(*args));
-	if (len != sizeof(*args)) {
-		EMSG("ReqFwd message of %zu bytes, expected %zu", len,
-		     sizeof(*args));
-		panic();
+	while (true) {
+		len = reqfwd_retrieve_message(channel_id, &msg, sizeof(msg));
+
+		if (len == sizeof(msg.args)) {
+			*args = msg.args;
+			return REQFWD_REGISTERS;
+		}
+
+		if (len == sizeof(msg.tee_call) &&
+		    msg.tee_call.hdr.servicegroup_id == RPMI_SRVGRP_TEE &&
+		    msg.tee_call.call.service_data_len == sizeof(*args) &&
+		    !memcmp(msg.tee_call.call.service, optee_service,
+			    sizeof(optee_service))) {
+			*args = msg.tee_call.args;
+			return REQFWD_TEE_CALL;
+		}
+
+		EMSG("ReqFwd message of %zu bytes is not a request", len);
+		reqfwd_complete_message(channel_id, &status, sizeof(status));
 	}
 }
 
 /*
- * Complete the current request with a0 to a4. Called with all exceptions
- * masked.
+ * Complete the current request. Its response is a0 to a4 where the
+ * registers came alone, and for a TEE_CALL the service response a1 to a4:
+ * a0 says that the call is done, which the completion does there. Called
+ * with all exceptions masked.
  */
 static void reqfwd_complete_request(uint32_t channel_id,
+				    enum reqfwd_encoding encoding,
 				    struct thread_abi_args *args)
 {
-	reqfwd_complete_message(channel_id, args, sizeof(unsigned long) * 5);
+	struct {
+		struct rpmi_tee_call_resp resp;
+		unsigned long a[4];
+	} __packed tee_call = {
+		.resp.status = RPMI_SUCCESS,
+		.resp.service_rsp_len = sizeof(tee_call.a),
+		.a = { args->a1, args->a2, args->a3, args->a4 },
+	};
+
+	if (encoding == REQFWD_TEE_CALL)
+		reqfwd_complete_message(channel_id, &tee_call,
+					sizeof(tee_call));
+	else
+		reqfwd_complete_message(channel_id, args,
+					sizeof(unsigned long) * 5);
 }
 
 #define ABI_ENTRY_TYPE_FAST		1
@@ -299,6 +398,7 @@ thread_return_to_udomain_by_sbi_mpxy(unsigned long arg0,
 {
 	struct thread_abi_args args = { .a0 = arg0, .a1 = arg1, .a2 = arg2,
 					.a3 = arg3, .a4 = arg4 };
+	enum reqfwd_encoding encoding = REQFWD_REGISTERS;
 	uint32_t channel_id = 0;
 
 	assert((thread_get_exceptions() & THREAD_EXCP_ALL) == THREAD_EXCP_ALL);
@@ -312,11 +412,18 @@ thread_return_to_udomain_by_sbi_mpxy(unsigned long arg0,
 	 */
 	if (arg0 != TEEABI_OPTEED_RETURN_ENTRY_DONE &&
 	    arg0 != TEEABI_OPTEED_RETURN_ON_DONE)
-		reqfwd_complete_request(channel_id, &args);
+		reqfwd_complete_request(channel_id,
+					reqfwd_cur_encoding[get_core_pos()],
+					&args);
 
 	while (1) {
-		reqfwd_retrieve_request(channel_id, &args);
+		/*
+		 * A request that leaves with an RPC is completed by another
+		 * call of this function, on this core: it finds here how.
+		 */
+		encoding = reqfwd_retrieve_request(channel_id, &args);
+		reqfwd_cur_encoding[get_core_pos()] = encoding;
 		thread_handle_request(&args);
-		reqfwd_complete_request(channel_id, &args);
+		reqfwd_complete_request(channel_id, encoding, &args);
 	}
 }
