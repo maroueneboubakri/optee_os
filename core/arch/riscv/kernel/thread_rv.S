@@ -482,6 +482,17 @@ ecall_from_user:
 	call	thread_scall_handler
 
 	/*
+	 * Mask all interrupts. thread_scall_handler() leaves them unmasked
+	 * in XIE, and a system call that entered and left another TA runs
+	 * with XSTATUS.IE set from thread_unwind_user_mode() on. An
+	 * interrupt taken once XEPC is restored below would leave its own
+	 * return address there, and the XRET would go to it instead of the
+	 * caller. XSTATUS is restored with IE clear and XIE after it, so
+	 * nothing is taken from here to the XRET.
+	 */
+	csrw	CSR_XIE, zero
+
+	/*
 	 * Save kernel sp we'll had at the beginning of this function.
 	 * This is when this TA has called another TA because
 	 * __thread_enter_user_mode() also saves the stack pointer in this
